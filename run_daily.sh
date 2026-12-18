@@ -34,11 +34,30 @@ if [ $status -eq 0 ]; then
     else
         echo "WARN: /mnt/data_lake not mounted, NAS backup skipped"
     fi
+    # Box-score guard (added 2026-12-18). The canonical bbl.db behind the
+    # score cards went stale for nine days (Hermes collector HTTP 401) and
+    # editions went out with "Box score unavailable" until someone read them.
+    # Report placeholders in today's edition, or a bbl.db older than a week,
+    # as "down" in Kuma. The run still exits 0: the edition itself is fine.
+    guard_msg=""
+    edition_file="site/bbl/$(date +%F).qmd"
+    if [ -f "$edition_file" ]; then
+        missing=$(grep -c 'Box score unavailable' "$edition_file")
+        [ "${missing:-0}" -gt 0 ] && guard_msg="boxscore-missing-${missing}"
+    fi
+    boxscore_db=$(sed -n 's/^boxscore_database: *//p' config.yaml)
+    if [ -n "$boxscore_db" ] && [ -f "$boxscore_db" ] && [ -n "$(find "$boxscore_db" -mtime +7)" ]; then
+        guard_msg="${guard_msg:+$guard_msg,}boxscore-db-stale"
+    fi
+    [ -n "$guard_msg" ] && echo "WARN: box-score guard: $guard_msg"
     # Re-check status: the backup above may have failed after a good
     # pipeline run, and "up" must only ever mean everything succeeded.
     if [ -f "$KUMA_URL_FILE" ]; then
-        if [ $status -eq 0 ]; then
+        if [ $status -eq 0 ] && [ -z "$guard_msg" ]; then
             curl -fsS "$(cat "$KUMA_URL_FILE")?status=up&msg=edition-ok" >/dev/null \
+                || echo "WARN: Kuma heartbeat failed"
+        elif [ $status -eq 0 ]; then
+            curl -fsS "$(cat "$KUMA_URL_FILE")?status=down&msg=${guard_msg}" >/dev/null \
                 || echo "WARN: Kuma heartbeat failed"
         else
             curl -fsS "$(cat "$KUMA_URL_FILE")?status=down&msg=backup-failed" >/dev/null \
